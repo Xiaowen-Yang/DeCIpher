@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 description = "CLI entry point for DeCIpher"
 
+[lib]
+name = "decipher_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "decipher"
+path = "src/bin/decipher.rs"
+
 [[bin]]
 name = "decipher-tui"
 path = "src/main.rs"

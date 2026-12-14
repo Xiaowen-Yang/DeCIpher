@@ -9,26 +9,31 @@ permissions:
   contents: write
 
 jobs:
-  # Build Rust TUI binaries for each platform
-  build-tui:
+  # Build Rust binaries for each platform
+  build:
     strategy:
       matrix:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
-            artifact: decipher-tui-darwin-arm64
+            artifact: decipher-darwin-arm64
+            legacy_artifact: decipher-tui-darwin-arm64
           - os: macos-13
             target: x86_64-apple-darwin
-            artifact: decipher-tui-darwin-x64
+            artifact: decipher-darwin-x64
+            legacy_artifact: decipher-tui-darwin-x64
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            artifact: decipher-tui-linux-x64
+            artifact: decipher-linux-x64
+            legacy_artifact: decipher-tui-linux-x64
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
-            artifact: decipher-tui-linux-arm64
+            artifact: decipher-linux-arm64
+            legacy_artifact: decipher-tui-linux-arm64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact: decipher-tui-win32-x64.exe
+            artifact: decipher-win32-x64.exe
+            legacy_artifact: decipher-tui-win32-x64.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -44,82 +49,58 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
 
-      - name: Build TUI
+      - name: Build CLI binaries
         run: cargo build --release -p decipher-cli --target ${{ matrix.target }}
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
 
-      - name: Rename binary
+      - name: Package binaries
         shell: bash
         run: |
-          SRC="target/${{ matrix.target }}/release/decipher-tui"
+          EXT=""
           if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            SRC="${SRC}.exe"
+            EXT=".exe"
           fi
-          cp "$SRC" "${{ matrix.artifact }}"
+          cp "target/${{ matrix.target }}/release/decipher${EXT}" "${{ matrix.artifact }}"
+          cp "target/${{ matrix.target }}/release/decipher-tui${EXT}" "${{ matrix.legacy_artifact }}"
 
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: ${{ matrix.artifact }}
+          path: |
+            ${{ matrix.artifact }}
+            ${{ matrix.legacy_artifact }}
 
-  # Publish npm package and create GitHub release with TUI binaries
+  # Validate version, run tests, and create GitHub Release with binaries
   release:
-    needs: build-tui
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-          registry-url: https://registry.npmjs.org
-
-      - run: pnpm install --frozen-lockfile
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Validate version
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
-          PKG_VERSION=$(node -p "require('./package.json').version")
-          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
-            echo "Error: tag v$TAG_VERSION does not match package.json version $PKG_VERSION"
+          CARGO_VERSION=$(awk -F'"' '/^\[workspace\.package\]/{in_pkg=1} in_pkg && /^version =/{print $2; exit}' Cargo.toml)
+          if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
+            echo "Error: tag v$TAG_VERSION does not match Cargo.toml workspace version $CARGO_VERSION"
             exit 1
           fi
-          echo "VERSION=$PKG_VERSION" >> "$GITHUB_ENV"
+          echo "VERSION=$CARGO_VERSION" >> "$GITHUB_ENV"
 
-      - run: pnpm test
+      - name: Run workspace tests
+        run: cargo test --workspace
 
-      # Update Homebrew formula sha256 now that the tag tarball is available
-      - name: Update Homebrew formula sha256
-        run: |
-          TARBALL_URL="https://github.com/${{ github.repository }}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz"
-          SHA256=$(curl -sL "$TARBALL_URL" | sha256sum | awk '{print $1}')
-          sed -i "s/sha256 \"[^\"]*\"/sha256 \"${SHA256}\"/" Formula/decipher-cli.rb
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add Formula/decipher-cli.rb
-          git diff --staged --quiet || git commit -m "chore: update Homebrew formula sha256 for ${GITHUB_REF_NAME}"
-          git push origin HEAD:main || true
-
-      - name: Publish to npm
-        run: npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      # Download all TUI binaries
       - uses: actions/download-artifact@v4
         with:
-          path: tui-binaries
+          path: release-binaries
 
       - name: List binaries
-        run: find tui-binaries -type f | sort
+        run: find release-binaries -type f | sort
 
-      # Create GitHub Release with TUI binaries attached
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -127,8 +108,8 @@ jobs:
           name: DeCIpher ${{ env.VERSION }}
           generate_release_notes: true
           files: |
-            tui-binaries/decipher-tui-darwin-arm64/decipher-tui-darwin-arm64
-            tui-binaries/decipher-tui-darwin-x64/decipher-tui-darwin-x64
-            tui-binaries/decipher-tui-linux-x64/decipher-tui-linux-x64
-            tui-binaries/decipher-tui-linux-arm64/decipher-tui-linux-arm64
-            tui-binaries/decipher-tui-win32-x64.exe/decipher-tui-win32-x64.exe
+            release-binaries/decipher-darwin-arm64/*
+            release-binaries/decipher-darwin-x64/*
+            release-binaries/decipher-linux-x64/*
+            release-binaries/decipher-linux-arm64/*
+            release-binaries/decipher-win32-x64.exe/*

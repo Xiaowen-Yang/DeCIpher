@@ -9,21 +9,14 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        node-version: [22, 24]
     steps:
       - uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ matrix.node-version }}
-          cache: pnpm
+      - name: Run workspace tests
+        run: cargo test --workspace
 
-      - run: pnpm install --frozen-lockfile
-
-      - run: pnpm test
+      - name: Build release binaries
+        run: cargo build --release --bin decipher --bin decipher-tui

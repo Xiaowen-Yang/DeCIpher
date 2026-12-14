@@ -5,216 +5,131 @@
     ( •ᴥ• )   DeCIpher v0.1.5
 ```
 
-A mission-driven local execution agent for CI/deployment tasks. Give it a goal — it plans, executes, verifies, and adapts until the job is done.
+A mission-driven local execution agent written in Rust. Give it a goal — it plans, executes, verifies, and adapts until the job is done.
 
 ---
 
 ## Quick Start (from source)
 
-Follow these steps in order. Each step explains what it is and why you need it.
+### Step 1: Install Rust
 
-### Step 0: Open a Terminal
-
-- **macOS**: press `Cmd + Space`, type "Terminal", press Enter.
-- **Windows**: press `Win + R`, type `cmd`, press Enter. Or search for "PowerShell".
-- **Linux**: press `Ctrl + Alt + T`.
-
-You will type (or paste) the commands below into this window, then press Enter to run them.
-
-### Step 1: Install Node.js (v22 or newer)
-
-Node.js is a program that runs JavaScript code. DeCIpher's startup script needs it.
-
-**Check if you already have it:**
-
-```bash
-node -v
-```
-
-If the output shows `v22.x.x` or higher, skip to Step 2. If it says "command not found" or shows a lower version, install it:
-
-<details>
-<summary><strong>macOS</strong></summary>
-
-Option A — Homebrew (if you have it):
-```bash
-brew install node@22
-```
-
-Option B — nvm (version manager):
-```bash
-curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
-```
-Close and reopen your terminal, then:
-```bash
-nvm install 22
-```
-</details>
-
-<details>
-<summary><strong>Windows</strong></summary>
-
-Download the installer from https://nodejs.org/en/download and run it.
-Or, if you have winget:
-```bash
-winget install OpenJS.NodeJS.LTS
-```
-</details>
-
-<details>
-<summary><strong>Linux</strong></summary>
-
-```bash
-curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
-```
-Close and reopen your terminal, then:
-```bash
-nvm install 22
-```
-</details>
-
-### Step 2: Install Rust
-
-Rust is a programming language. DeCIpher's terminal interface (TUI) is written in Rust, so you need the Rust compiler to build it.
-
-**Check if you already have it:**
+DeCIpher is a pure Rust workspace. Check if you already have Rust installed:
 
 ```bash
 rustc --version
 ```
 
-If it prints a version number, skip to Step 3. Otherwise, install it:
+If it prints a version number, skip to Step 2. Otherwise, install it with [rustup](https://rustup.rs):
 
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-When prompted, choose the default installation (press Enter). After it finishes, close and reopen your terminal so the `cargo` command becomes available.
+When prompted, choose the default installation (press Enter), then restart your terminal so `cargo` is available.
 
-> **Windows users**: download the installer from https://rustup.rs and run it.
-
-### Step 3: Install pnpm
-
-pnpm is a package manager for JavaScript. It downloads the libraries DeCIpher depends on.
-
-```bash
-npm install -g pnpm
-```
-
-(`npm` was installed automatically when you installed Node.js in Step 1.)
-
-### Step 4: Download the project
-
-If you haven't already, clone (download) the project:
+### Step 2: Clone and build
 
 ```bash
 git clone https://github.com/Xiaowen-Yang/DeCIpher.git
 cd DeCIpher
+cargo build --release --bin decipher --bin decipher-tui
 ```
 
-> If `git` is not found: install it from https://git-scm.com/downloads.
-
-### Step 5: Install JavaScript dependencies
+Or install directly into your `$PATH` (`~/.cargo/bin`):
 
 ```bash
-pnpm install
+cargo install --path crates/cli
 ```
 
-This reads `package.json` and downloads everything DeCIpher's JavaScript side needs.
+### Step 3: Configure an AI provider
 
-### Step 6: Build the Rust TUI
-
-```bash
-cargo build --bin decipher-tui
-```
-
-This compiles the terminal interface. The first build may take 1–3 minutes (it downloads and compiles Rust dependencies). Subsequent builds are much faster.
-
-### Step 7: Configure an AI provider
-
-DeCIpher needs an API key from an AI provider (OpenAI, Anthropic, etc.) to work. Set one up:
+Set your provider and API key (stored in `~/.decipher/config.json`):
 
 ```bash
-# For OpenAI:
-./bin/decipher setting set provider openai
-./bin/decipher setting set api-key sk-YOUR_KEY_HERE
-
 # For Anthropic:
-./bin/decipher setting set provider anthropic
-./bin/decipher setting set api-key sk-ant-YOUR_KEY_HERE
+decipher setting set provider anthropic
+decipher setting set api-key sk-ant-YOUR_KEY_HERE
+
+# For OpenAI:
+decipher setting set provider openai
+decipher setting set model gpt-4o
+decipher setting set api-key sk-YOUR_KEY_HERE
+
+# Custom OpenAI-compatible endpoint (DeepSeek, Ollama, vLLM, etc.):
+decipher setting set provider custom
+decipher setting set base-url https://your-api.com/v1/chat/completions
+decipher setting set model your-model
+decipher setting set api-key your-key
 ```
 
-Replace `sk-YOUR_KEY_HERE` with your actual API key (you get this from the provider's website).
+You can also configure via environment variables (`DECIPHER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DECIPHER_MODEL`, `DECIPHER_BASE_URL`, `DECIPHER_PROVIDER`).
 
-### Step 8: Run DeCIpher
+### Step 4: Run DeCIpher
 
 ```bash
-./bin/decipher
+# Interactive TUI mode
+decipher
+
+# Interactive TUI starting in plan mode
+decipher --plan
+
+# Non-interactive headless execution
+decipher exec "Fix this Docker build failure"
+decipher exec "Run unit tests and summarize failures" --output-format json
 ```
 
-You should see the DeCIpher interface. Type a task (e.g. "Fix this Docker build failure") and press Enter.
-
----
-
-## Verify your setup
-
-If something feels wrong, run the built-in health check:
-
-```bash
-./bin/decipher doctor
-```
-
-It will tell you what is missing or misconfigured.
+*(If running from the build directory without `cargo install`, use `./target/release/decipher` or `./target/release/decipher-tui`.)*
 
 ---
 
 ## Updating
 
 ```bash
-git pull              # get latest code
-pnpm install          # update JS dependencies (if any changed)
-cargo build --bin decipher-tui   # rebuild the TUI
+git pull
+cargo build --release --bin decipher --bin decipher-tui
 ```
 
 ---
 
 ## Usage
 
-### Interactive Mode
+### CLI Commands
 
-When you run `./bin/decipher`, the terminal UI starts:
+| Command | Description |
+|---------|-------------|
+| `decipher` | Start interactive TUI mode |
+| `decipher --plan` | Start interactive TUI in plan mode |
+| `decipher exec <task>` | Run a mission non-interactively (`--output-format text\|json`, `--quiet`) |
+| `decipher setting show` | Print current configuration (API key masked) |
+| `decipher setting set <key> <value>` | Update a config key (`provider`, `model`, `base_url`, `api_key`, `policy_mode`, etc.) |
+| `decipher setting reset` | Reset `~/.decipher/config.json` to defaults |
+| `decipher --help` | Show CLI usage |
+| `decipher --version` | Show version |
+
+### Interactive Mode
 
 ```
     /\_/\
    ( •ᴥ• )  DeCIpher v0.1.5
 
-  provider   openai
-  model      gpt-4o
+  provider   anthropic
+  model      claude-sonnet-4-6
   directory  ~/my-project
-  approval   on-request  last: idle
   api key    ● configured
 
   Type a mission, paste a path, or /help for commands.
-  ctrl+r history  ctrl+c quit
 
 │ ❯ Fix this Docker build failure
 
 ┌ MISSION ────────────────────────────────────────────────
-  Understood: Fix this Docker build failure
-
-  Plan:
-    1. Inspect target
-    2. Execute action
-    3. Verify result
-
-  ✓ exec_command — Clone the repository (6.4s)
-  ✓ read_file — Read Dockerfile (2.1s)
-  ✗ exec_command — Docker build failed (12.2s)
-
+  ✓ exec_command — Inspect workspace (1.2s)
+  ✓ read_file — Read Dockerfile (0.1s)
+  ✓ apply_patch — Fix COPY path (0.1s)
+  ✓ exec_command — Rebuild Docker image (8.4s)
 ────────────────────────────────────────────────
   [RESULT]
-  Outcome:     PASS (42.3s)
-  Turns:       8
+  Outcome:     PASS (9.8s)
+  Turns:       4
   Summary:     Fixed COPY path and rebuilt successfully.
 ────────────────────────────────────────────────
 ```
@@ -239,65 +154,63 @@ When you run `./bin/decipher`, the terminal UI starts:
 
 | Command | Description |
 |---------|-------------|
-| `/help` | Show all commands |
-| `/model [name]` | Show or change AI model |
-| `/setting show\|set` | Manage configuration |
-| `/status` | Current session snapshot |
-| `/plan` | Current mission plan |
-| `/review` | Review patch before write-back |
-| `/resume` | Resume last interrupted mission |
-| `/transcript` | Show command transcript |
-| `/artifacts` | Show saved artifacts |
-| `/doctor` | Check environment |
-| `/agents` | List available agents |
-| `/quit` | Exit |
-
-### Additional Provider Setup
-
-```bash
-# Custom OpenAI-compatible endpoint (DeepSeek, Ollama, etc.)
-./bin/decipher setting set provider custom
-./bin/decipher setting set base_url https://your-api.com/v1/chat/completions
-./bin/decipher setting set model your-model
-./bin/decipher setting set api-key your-key
-```
-
-Config is stored at `~/.decipher/config.json`.
+| `/model [name]` | Show or switch active model |
+| `/sessions` | List recorded sessions |
+| `/resume [id]` | Resume a previous session |
+| `/memory [list\|add\|clear]` | Manage persistent workspace memories |
+| `/skills` | List loaded skills (`~/.decipher/skills/`, `.decipher/skills/`) |
+| `/mcp` | Show configured MCP servers and tools (`~/.decipher/mcp.json`) |
+| `/hooks` | Show configured lifecycle hooks (`~/.decipher/hooks.json`) |
+| `/init` | Generate project instruction template |
+| `/export [path]` | Export session transcript |
+| `/clear` | Clear chat view |
+| `/copy` | Copy last output to clipboard |
 
 ---
 
-## How It Works
-
-```
-User Goal
-   → Mission Planner (understand + decompose)
-   → Execution Loop (commands, file generation, repair)
-   → Verification Layer (check results)
-   → Adapt or Complete
-```
-
-DeCIpher stops early with `NEEDS_HUMAN_REVIEW` when confidence is low, the same fix is attempted twice, or changes touch too many files.
-
 ## Architecture
 
-```
-Rust TUI (crossterm)          Node.js Agent Backend
-┌──────────────────┐          ┌──────────────────────┐
-│ Input handling    │  JSON    │ Mission planner      │
-│ Prompt rendering  │◄────────►│ Execution loop       │
-│ Markdown output   │ stdin/   │ Tool runner          │
-│ Approval flow     │ stdout   │ Verification layer   │
-│ Streaming display │          │ LLM API abstraction  │
-└──────────────────┘          └──────────────────────┘
+DeCIpher runs as a single Rust async process (Tokio) with zero external runtime dependencies:
+
+```text
+decipher / decipher-tui (crates/cli)
+  ├── TUI Frontend (crates/tui + crates/markdown + crates/clipboard)
+  │     ratatui Fixed inline viewport (native scrollback, no alternate screen)
+  │     communicates in-process over tokio::mpsc (crates/protocol)
+  │
+  ├── Agent Runtime (crates/runtime)
+  │     Streaming tool-use loop, context compaction, subagents,
+  │     shell hooks, skills, instructions, git context, output parser
+  │
+  ├── Tools & MCP (crates/tools + crates/mcp)
+  │     Filesystem, patch, search, shell exec, read-only kubectl,
+  │     subagent spawning, and external MCP stdio tool servers
+  │
+  ├── Policy Engine (crates/policy)
+  │     Risk classification (read/write/exec/destructive) & approval modes
+  │
+  ├── Providers (crates/providers + crates/mock-provider)
+  │     Anthropic & OpenAI-compatible SSE streaming + offline mock provider
+  │
+  └── Session Store (crates/session-store)
+        Append-only JSONL session logs, index, and workspace memory store
 ```
 
 ## Tech Stack
 
-- **TUI**: Rust + crossterm (inline rendering, no alternate screen)
-- **Agent**: Node.js 22+ (ESM)
-- **Tests**: `node:test` (built-in)
-- **Colors**: `picocolors` (Node.js), ANSI RGB (Rust)
-- **API**: Native `fetch`, OpenAI/Anthropic/custom providers
+- **Language & Runtime**: Rust (2021 edition) + Tokio async runtime
+- **TUI**: `ratatui` + `crossterm` (inline fixed viewport, native terminal scrollback)
+- **Markdown & Diff**: `pulldown-cmark` + `syntect`
+- **LLM API**: `reqwest` streaming SSE (Anthropic, OpenAI, and custom OpenAI-compatible endpoints)
+- **Extensibility**: MCP stdio JSON-RPC client, Shell Hooks, Markdown Skills
+- **Tests**: `cargo test --workspace` (unit + integration + mock-provider scenario tests)
+
+## Development
+
+```bash
+cargo test --workspace
+cargo build --release --bin decipher --bin decipher-tui
+```
 
 ## License
 
