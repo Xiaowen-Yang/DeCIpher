@@ -9,6 +9,7 @@
 
 pub mod exec;
 pub mod files;
+pub mod offload;
 pub mod patch;
 pub mod search;
 pub mod subagent;
@@ -38,6 +39,10 @@ pub struct ToolContext {
     pub depth: u8,
     /// Policy mode inherited from the parent agent config.
     pub policy_mode: decipher_policy::PolicyMode,
+    /// Session identifier used to namespace offloaded tool outputs.
+    pub session_id: String,
+    /// Optional directory override for offloaded tool output files.
+    pub offload_dir: Option<std::path::PathBuf>,
 }
 
 /// Result from a single tool invocation.
@@ -199,6 +204,8 @@ mod tests {
             event_tx: None,
             depth: 0,
             policy_mode: decipher_policy::PolicyMode::Auto,
+            session_id: String::new(),
+            offload_dir: None,
         };
         let out = dispatch("nonexistent_tool", &serde_json::json!({}), &ctx)
             .await

@@ -2,6 +2,7 @@
 //!
 //! Port source: `agents/executor/tools.js` exec_command / kubectl_* handlers.
 
+use super::offload::{offload_if_large, truncate_utf8};
 use super::{resolve_path, ToolContext, ToolOutput};
 use crate::output_parser::{self, ParsedOutput};
 use serde_json::Value;
@@ -42,16 +43,8 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, crate::R
         OUTPUT_LIMIT
     };
     let output = result.output.clone();
-    let truncated = output.len() > limit;
-    let preview = if truncated {
-        format!(
-            "{}\n... (output truncated: {} chars total)",
-            &output[..limit],
-            output.len()
-        )
-    } else {
-        output.clone()
-    };
+    let prepared = offload_if_large("exec_command", &output, limit, ctx).await;
+    let preview = prepared.preview;
 
     let status_tag = if result.exit_code != 0 { " (FAILED)" } else { "" };
     let llm_text = format!(
@@ -297,14 +290,20 @@ async fn run_kubectl_cmd(cmd: &str, ctx: &ToolContext) -> Result<ToolOutput, cra
     let workdir = std::path::PathBuf::from(&ctx.workspace);
     let result = exec_shell(cmd, &workdir, 30, None).await;
     let success = result.exit_code == 0;
+    let limit = if success {
+        OUTPUT_LIMIT
+    } else {
+        OUTPUT_LIMIT_FAILURE
+    };
+    let prepared = offload_if_large("kubectl", &result.output, limit, ctx).await;
     let llm_text = format!(
         "[Tool result: kubectl]\nCommand: {}\nExit code: {}\nOutput:\n{}",
         cmd,
         result.exit_code,
-        if result.output.is_empty() {
+        if prepared.preview.is_empty() {
             "(no output)"
         } else {
-            &result.output
+            &prepared.preview
         }
     );
     let summary = if success {
@@ -327,7 +326,7 @@ fn truncate_summary(s: &str, max: usize) -> String {
     if first_line.len() <= max {
         first_line.to_string()
     } else {
-        format!("{}…", &first_line[..max])
+        format!("{}…", truncate_utf8(first_line, max))
     }
 }
 
@@ -346,6 +345,8 @@ mod tests {
             event_tx: None,
             depth: 0,
             policy_mode: decipher_policy::PolicyMode::Auto,
+            session_id: String::new(),
+            offload_dir: None,
         }
     }
 
@@ -379,5 +380,51 @@ mod tests {
         let args = serde_json::json!({ "cmd": "echo stderr_line >&2" });
         let out = run(&args, &ctx()).await.unwrap();
         assert!(out.raw_output.as_deref().unwrap_or("").contains("stderr_line"));
+    }
+
+    #[tokio::test]
+    async fn exec_oversized_failure_offloads_and_preserves_head_tail() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut c = ctx();
+        c.workspace = dir.path().to_string_lossy().to_string();
+        c.offload_dir = Some(dir.path().to_path_buf());
+
+        let cmd = "echo 'BUILD_HEAD: starting build'; \
+                   i=0; while [ $i -lt 300 ]; do echo \"log_line_$i: compiling 中文模块 🚀 payload_padding_data\"; i=$((i+1)); done; \
+                   echo 'FATAL_TAIL: error[E0308] mismatched types at src/lib.rs:99' >&2; \
+                   exit 1";
+        let args = serde_json::json!({ "cmd": cmd });
+        let out = run(&args, &c).await.unwrap();
+
+        assert!(!out.success);
+        assert_eq!(out.exit_code, Some(1));
+        assert!(out.llm_text.contains("BUILD_HEAD: starting build"));
+        assert!(out.llm_text.contains("FATAL_TAIL: error[E0308] mismatched types at src/lib.rs:99"));
+        assert!(out.llm_text.contains("Full output saved to:"));
+
+        // Locate the offloaded log and verify grep_search can inspect middle lines.
+        let log_file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("log"))
+            .expect("expected offloaded .log file");
+        let saved = std::fs::read_to_string(&log_file).unwrap();
+        assert!(saved.contains("log_line_150"));
+        assert!(saved.contains("FATAL_TAIL"));
+
+        let grep_args = serde_json::json!({
+            "pattern": "log_line_150",
+            "path": log_file.to_string_lossy().as_ref()
+        });
+        let grep_out = crate::tools::search::grep(&grep_args, &c).await.unwrap();
+        assert!(grep_out.llm_text.contains("log_line_150"));
+    }
+
+    #[test]
+    fn truncate_summary_handles_multibyte_utf8() {
+        let line = "错误：编译失败🔥".repeat(20);
+        let s = truncate_summary(&line, 10);
+        assert!(s.ends_with('…'));
     }
 }

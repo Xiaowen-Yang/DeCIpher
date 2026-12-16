@@ -6,10 +6,13 @@
 //! Port source: `agents/executor/tools.js` search/grep handlers
 //! (which shell out to `grep -r` and `find`).
 
+use super::offload::offload_if_large;
 use super::{resolve_path, ToolContext, ToolOutput};
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+
+const SEARCH_LIMIT: usize = 4000;
 
 /// search — full-text search across files.
 pub async fn search(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, crate::RuntimeError> {
@@ -55,16 +58,20 @@ pub async fn search(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, crate
         .await
     };
 
-    let output = truncate_output(&result.output, 4000);
+    let prepared = offload_if_large("search", &result.output, SEARCH_LIMIT, ctx).await;
     let success = result.exit_code == 0 || result.exit_code == 1; // grep exits 1 = no match
     let llm_text = format!(
         "[Tool result: search]\nQuery: {query}\nPath: {dir}\n{}",
-        if output.is_empty() { "(no matches)" } else { &output }
+        if prepared.preview.is_empty() {
+            "(no matches)"
+        } else {
+            &prepared.preview
+        }
     );
-    let summary = if output.is_empty() {
+    let summary = if result.output.is_empty() {
         "no matches".to_string()
     } else {
-        format!("{} result lines", output.lines().count())
+        format!("{} result lines", result.output.lines().count())
     };
 
     Ok(ToolOutput {
@@ -120,16 +127,20 @@ pub async fn grep(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, crate::
     };
 
     let result = run_cmd(&cmd, &std::path::PathBuf::from(&ctx.workspace), 15).await;
-    let output = truncate_output(&result.output, 4000);
+    let prepared = offload_if_large("grep_search", &result.output, SEARCH_LIMIT, ctx).await;
     let success = result.exit_code == 0 || result.exit_code == 1;
     let llm_text = format!(
         "[Tool result: grep_search]\nPattern: {pattern}\nPath: {dir}\n{}",
-        if output.is_empty() { "(no matches)" } else { &output }
+        if prepared.preview.is_empty() {
+            "(no matches)"
+        } else {
+            &prepared.preview
+        }
     );
-    let summary = if output.is_empty() {
+    let summary = if result.output.is_empty() {
         "no matches".to_string()
     } else {
-        format!("{} result lines", output.lines().count())
+        format!("{} result lines", result.output.lines().count())
     };
 
     Ok(ToolOutput {
@@ -176,16 +187,20 @@ pub async fn file_search(
     };
 
     let result = run_cmd(&cmd, &std::path::PathBuf::from(&ctx.workspace), 15).await;
-    let output = truncate_output(&result.output, 4000);
+    let prepared = offload_if_large("file_search", &result.output, SEARCH_LIMIT, ctx).await;
     let success = result.exit_code == 0;
     let llm_text = format!(
         "[Tool result: file_search]\nPattern: {pattern}\nPath: {dir}\n{}",
-        if output.is_empty() { "(no matches)" } else { &output }
+        if prepared.preview.is_empty() {
+            "(no matches)"
+        } else {
+            &prepared.preview
+        }
     );
-    let summary = if output.is_empty() {
+    let summary = if result.output.is_empty() {
         "no files found".to_string()
     } else {
-        format!("{} files found", output.lines().count())
+        format!("{} files found", result.output.lines().count())
     };
 
     Ok(ToolOutput {
@@ -282,21 +297,13 @@ fn shell_escape(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn truncate_output(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        s.to_string()
-    } else {
-        format!("{}\n... (truncated)", &s[..max])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn ctx() -> ToolContext {
+    fn make_ctx(dir: &std::path::Path) -> ToolContext {
         ToolContext {
-            workspace: std::env::temp_dir().to_string_lossy().to_string(),
+            workspace: dir.to_string_lossy().to_string(),
             on_exec_output: None,
             mcp_clients: None,
             api_key: String::new(),
@@ -305,6 +312,8 @@ mod tests {
             event_tx: None,
             depth: 0,
             policy_mode: decipher_policy::PolicyMode::Auto,
+            session_id: String::new(),
+            offload_dir: Some(dir.to_path_buf()),
         }
     }
 
@@ -325,17 +334,7 @@ mod tests {
         std::fs::write(dir.path().join("beta.txt"), "b").unwrap();
         std::fs::write(dir.path().join("gamma.rs"), "c").unwrap();
 
-        let ctx = ToolContext {
-            workspace: dir.path().to_string_lossy().to_string(),
-            on_exec_output: None,
-            mcp_clients: None,
-            api_key: String::new(),
-            model: String::new(),
-            base_url: None,
-            event_tx: None,
-            depth: 0,
-            policy_mode: decipher_policy::PolicyMode::Auto,
-        };
+        let ctx = make_ctx(dir.path());
         let args = serde_json::json!({
             "pattern": "*.txt",
             "path": dir.path().to_string_lossy().as_ref()
@@ -351,22 +350,44 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(dir.path().join("code.rs"), "fn hello_world() {}").unwrap();
 
-        let ctx = ToolContext {
-            workspace: dir.path().to_string_lossy().to_string(),
-            on_exec_output: None,
-            mcp_clients: None,
-            api_key: String::new(),
-            model: String::new(),
-            base_url: None,
-            event_tx: None,
-            depth: 0,
-            policy_mode: decipher_policy::PolicyMode::Auto,
-        };
+        let ctx = make_ctx(dir.path());
         let args = serde_json::json!({
             "pattern": "hello_world",
             "path": dir.path().to_string_lossy().as_ref()
         });
         let out = grep(&args, &ctx).await.unwrap();
         assert!(out.raw_output.as_deref().unwrap_or("").contains("hello_world"));
+    }
+
+    #[tokio::test]
+    async fn grep_search_oversized_output_offloads_and_preserves_head_tail() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let offload_dir = tempfile::TempDir::new().unwrap();
+        let content = (0..200)
+            .map(|i| format!("MATCH_ITEM_{i:03}: 中文匹配内容 🚀 padding_text_for_offload"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.path().join("big.txt"), &content).unwrap();
+
+        let mut ctx = make_ctx(dir.path());
+        ctx.offload_dir = Some(offload_dir.path().to_path_buf());
+        let args = serde_json::json!({
+            "pattern": "MATCH_ITEM_",
+            "path": dir.path().to_string_lossy().as_ref()
+        });
+        let out = grep(&args, &ctx).await.unwrap();
+        assert!(out.success);
+        assert!(out.llm_text.contains("MATCH_ITEM_000"));
+        assert!(out.llm_text.contains("MATCH_ITEM_199"));
+        assert!(out.llm_text.contains("Full output saved to:"));
+
+        let saved_log = std::fs::read_dir(offload_dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("log"))
+            .expect("expected offloaded grep_search .log file");
+        let saved = std::fs::read_to_string(saved_log).unwrap();
+        assert!(saved.contains("MATCH_ITEM_100"));
     }
 }

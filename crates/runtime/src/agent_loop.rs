@@ -155,6 +155,8 @@ impl AgentLoop {
             event_tx: Some(event_tx.clone()),
             depth: config.depth,
             policy_mode: config.policy_mode,
+            session_id: session_id.clone(),
+            offload_dir: None,
         };
 
         let mut outcome = RunOutcome::Fail;

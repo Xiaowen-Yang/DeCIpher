@@ -2,6 +2,7 @@
 //!
 //! Port source: `agents/executor/tools.js` read_file / write_file handlers.
 
+use super::offload::preview_existing_file;
 use super::{resolve_path, ToolContext, ToolOutput};
 use serde_json::Value;
 use tokio::fs;
@@ -24,20 +25,11 @@ pub async fn read(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, crate::
 
     match fs::read_to_string(&path).await {
         Ok(content) => {
-            let truncated = content.len() > FILE_LIMIT;
-            let preview = if truncated {
-                format!(
-                    "{}\n... (file truncated: {} chars total)",
-                    &content[..FILE_LIMIT],
-                    content.len()
-                )
-            } else {
-                content.clone()
-            };
+            let prepared = preview_existing_file(&content, FILE_LIMIT, &path);
             let llm_text = format!(
                 "[Tool result: read_file]\nPath: {}\nContent:\n{}",
                 path.display(),
-                preview
+                prepared.preview
             );
             Ok(ToolOutput::ok(
                 format!("{} ({} chars)", path.display(), content.len()),
@@ -263,7 +255,6 @@ fn generate_diff_preview(old: Option<&str>, new: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn tmpdir() -> (tempfile::TempDir, ToolContext) {
         let dir = tempfile::TempDir::new().unwrap();
@@ -277,6 +268,8 @@ mod tests {
             event_tx: None,
             depth: 0,
             policy_mode: decipher_policy::PolicyMode::Auto,
+            session_id: String::new(),
+            offload_dir: None,
         };
         (dir, ctx)
     }
@@ -344,5 +337,24 @@ mod tests {
         let args = serde_json::json!({ "path": nested, "content": "nested" });
         let wr = write(&args, &ctx).await.unwrap();
         assert!(wr.success, "failed: {}", wr.llm_text);
+    }
+
+    #[tokio::test]
+    async fn read_oversized_utf8_file_preserves_head_and_tail() {
+        let (dir, ctx) = tmpdir();
+        let path = dir.path().join("large_utf8.log");
+        let content = format!(
+            "FILE_HEAD_中文🚀\n{}\nFILE_TAIL_错误栈❌",
+            "中间日志行：检测服务状态🔥\n".repeat(300)
+        );
+        std::fs::write(&path, &content).unwrap();
+
+        let args = serde_json::json!({ "path": path.to_string_lossy().as_ref() });
+        let rd = read(&args, &ctx).await.unwrap();
+        assert!(rd.success);
+        assert!(rd.llm_text.contains("FILE_HEAD_中文🚀"));
+        assert!(rd.llm_text.contains("FILE_TAIL_错误栈❌"));
+        assert!(rd.llm_text.contains("omitted"));
+        assert!(rd.llm_text.contains(&path.display().to_string()));
     }
 }

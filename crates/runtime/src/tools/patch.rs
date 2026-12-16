@@ -410,6 +410,8 @@ mod tests {
             event_tx: None,
             depth: 0,
             policy_mode: decipher_policy::PolicyMode::Auto,
+            session_id: String::new(),
+            offload_dir: None,
         };
         let patch = "\
 --- a/hello.txt
