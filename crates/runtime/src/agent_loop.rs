@@ -33,7 +33,10 @@ use tokio::sync::mpsc;
 
 use crate::{
     RuntimeError,
-    compaction::{compact_messages, should_compact},
+    compaction::{
+        compact_messages, estimate_message_tokens, mask_old_tool_results, should_hard_compact,
+        should_mask,
+    },
     hooks::{HookConfig, fire_post_tool_use, fire_pre_tool_use, fire_session_event},
     skills::format_skills_section,
     tools::{ToolContext, dispatch},
@@ -42,6 +45,8 @@ use crate::{
 
 const MAX_NO_TOOL_CALLS: u32 = 3;
 const COMPACT_KEEP_RECENT: usize = 6;
+const MASK_KEEP_RECENT_TURNS: usize = 3;
+const MASK_MAX_RESULT_CHARS: usize = 400;
 
 /// The agent loop entry point.
 pub struct AgentLoop;
@@ -515,10 +520,8 @@ impl AgentLoop {
                 });
             }
 
-            // ── Compaction ────────────────────────────────────────────────────
-            if should_compact(last_prompt_tokens, context_window) && messages.len() > 8 {
-                messages = compact_messages(&messages, COMPACT_KEEP_RECENT);
-            }
+            // ── Two-tier context compaction ───────────────────────────────────
+            messages = apply_compaction_watermarks(messages, last_prompt_tokens, context_window);
         }
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -897,6 +900,28 @@ fn build_system_prompt(config: &AgentConfig) -> String {
     prompt
 }
 
+fn apply_compaction_watermarks(
+    mut messages: Vec<Message>,
+    last_prompt_tokens: u32,
+    context_window: u32,
+) -> Vec<Message> {
+    if !should_mask(last_prompt_tokens, context_window) {
+        return messages;
+    }
+
+    let before_est = estimate_message_tokens(&messages);
+    messages = mask_old_tool_results(&messages, MASK_KEEP_RECENT_TURNS, MASK_MAX_RESULT_CHARS);
+    let after_est = estimate_message_tokens(&messages);
+    let reclaimed = before_est.saturating_sub(after_est);
+    let effective_tokens = last_prompt_tokens.saturating_sub(reclaimed);
+
+    if should_hard_compact(effective_tokens, context_window) && messages.len() > 8 {
+        messages = compact_messages(&messages, COMPACT_KEEP_RECENT);
+    }
+
+    messages
+}
+
 fn build_initial_user_message(config: &AgentConfig) -> String {
     format!(
         "Mission: {}\nWorkspace: {}\n\nBegin. What is your first action?",
@@ -1081,5 +1106,70 @@ mod tests {
         };
         let prompt = build_system_prompt(&config);
         assert!(!prompt.contains("## Memory"));
+    }
+
+    fn make_tool_history(turns: usize, result_size: usize) -> Vec<Message> {
+        let mut messages = vec![Message {
+            role: "user".to_string(),
+            content: MessageContent::Text("Mission: fix tests".to_string()),
+        }];
+        let payload = "log line output ".repeat(result_size / 16 + 1);
+        for i in 1..=turns {
+            let id = format!("call_{i}");
+            messages.push(Message {
+                role: "assistant".to_string(),
+                content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "exec_command".to_string(),
+                    input: serde_json::json!({"cmd": "cargo test"}),
+                }]),
+            });
+            messages.push(Message {
+                role: "user".to_string(),
+                content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: payload.clone(),
+                    is_error: false,
+                }]),
+            });
+        }
+        messages
+    }
+
+    #[test]
+    fn watermarks_below_soft_threshold_is_noop() {
+        let history = make_tool_history(6, 2000);
+        let original_tokens = estimate_message_tokens(&history);
+        let out = apply_compaction_watermarks(history.clone(), 60_000, 100_000);
+        assert_eq!(out.len(), history.len());
+        assert_eq!(estimate_message_tokens(&out), original_tokens);
+    }
+
+    #[test]
+    fn watermarks_soft_threshold_masks_without_layer2_compaction() {
+        let history = make_tool_history(6, 2000);
+        let before_tokens = estimate_message_tokens(&history);
+        let out = apply_compaction_watermarks(history.clone(), 70_000, 100_000);
+        assert_eq!(out.len(), history.len());
+        assert!(estimate_message_tokens(&out) < before_tokens);
+    }
+
+    #[test]
+    fn watermarks_reclaimed_tokens_prevent_layer2_compaction() {
+        // 6 turns x 16KB old results => masking 3 old turns reclaims ~12,000 tokens.
+        // Starting at 85,000 / 100,000 (85%), effective tokens drop to ~73,000 (< 80%),
+        // so Layer 2 compaction is skipped.
+        let history = make_tool_history(6, 16_000);
+        let out = apply_compaction_watermarks(history.clone(), 85_000, 100_000);
+        assert_eq!(out.len(), history.len());
+        assert!(estimate_message_tokens(&out) < estimate_message_tokens(&history));
+    }
+
+    #[test]
+    fn watermarks_triggers_layer2_when_still_above_hard_threshold() {
+        // Small results yield zero masking savings, so 85% stays >= 80% and triggers Layer 2.
+        let history = make_tool_history(6, 64);
+        let out = apply_compaction_watermarks(history.clone(), 85_000, 100_000);
+        assert!(out.len() < history.len());
     }
 }

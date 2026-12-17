@@ -1,19 +1,66 @@
-//! Token-aware context compaction.
+//! Token-aware two-tier context compaction.
 //!
-//! Compacts middle turns once prompt tokens reach 75% of the context window,
-//! preserving `messages[0]`, atomic `ToolUse`/`ToolResult` turns, and strict role alternation.
+//! Tier 1 (`mask_old_tool_results`) folds oversized `ToolResult` bodies from
+//! older turns once prompt tokens reach the soft watermark (65%).
+//! Tier 2 (`compact_messages`) compacts middle turns once estimated tokens still
+//! reach the hard watermark (80%), preserving `messages[0]`, atomic
+//! `ToolUse`/`ToolResult` turns, and strict role alternation.
 
 use decipher_providers::types::{ContentBlock, Message, MessageContent};
 
-/// Returns true if the current prompt token count warrants compaction.
-///
-/// Threshold: 75% of the model context window.
-/// `prompt_tokens` is the actual token count from the last API response.
+/// Soft watermark: trigger Layer 1 observation masking.
+pub const MASK_THRESHOLD: f64 = 0.65;
+/// Hard watermark: trigger Layer 2 compaction when masking is insufficient.
+pub const HARD_COMPACT_THRESHOLD: f64 = 0.80;
+
+const MASKED_PREFIX: &str = "[tool_result omitted:";
+
+/// Returns true if `prompt_tokens` reaches the soft threshold (65%) for observation masking.
+pub fn should_mask(prompt_tokens: u32, context_window: u32) -> bool {
+    if context_window == 0 || prompt_tokens == 0 {
+        return false;
+    }
+    prompt_tokens as f64 / context_window as f64 >= MASK_THRESHOLD
+}
+
+/// Returns true if `prompt_tokens` reaches the hard threshold (80%) for Layer 2 compaction.
+pub fn should_hard_compact(prompt_tokens: u32, context_window: u32) -> bool {
+    if context_window == 0 || prompt_tokens == 0 {
+        return false;
+    }
+    prompt_tokens as f64 / context_window as f64 >= HARD_COMPACT_THRESHOLD
+}
+
+/// Returns true if `prompt_tokens` reaches 75% of `context_window`.
 pub fn should_compact(prompt_tokens: u32, context_window: u32) -> bool {
     if context_window == 0 || prompt_tokens == 0 {
         return false;
     }
     prompt_tokens as f64 / context_window as f64 >= 0.75
+}
+
+/// Rough token estimate (~4 bytes per token) across all messages for compaction budgeting.
+pub fn estimate_message_tokens(messages: &[Message]) -> u32 {
+    let total_bytes: usize = messages
+        .iter()
+        .map(|m| {
+            let content_bytes = match &m.content {
+                MessageContent::Text(t) => t.len(),
+                MessageContent::Blocks(blocks) => blocks
+                    .iter()
+                    .map(|b| match b {
+                        ContentBlock::Text { text } => text.len(),
+                        ContentBlock::ToolUse { name, input, .. } => {
+                            name.len() + input.to_string().len()
+                        }
+                        ContentBlock::ToolResult { content, .. } => content.len(),
+                    })
+                    .sum(),
+            };
+            m.role.len() + content_bytes
+        })
+        .sum();
+    total_bytes.div_ceil(4) as u32
 }
 
 /// Returns true if `msg` is an assistant message containing at least one `ToolUse` block.
@@ -139,6 +186,157 @@ fn merge_consecutive_same_role(messages: Vec<Message>) -> Vec<Message> {
         merged.push(msg);
     }
     merged
+}
+
+/// Fold oversized `ToolResult` contents in turns older than `keep_recent_turns`.
+///
+/// Preserves `messages[0]`, all `assistant` messages, all `tool_use_id` and `is_error`
+/// fields, short results (`<= max_result_chars`), and recent turns verbatim.
+pub fn mask_old_tool_results(
+    messages: &[Message],
+    keep_recent_turns: usize,
+    max_result_chars: usize,
+) -> Vec<Message> {
+    if messages.len() <= 1 {
+        return messages.to_vec();
+    }
+
+    let groups = atomic_groups(messages);
+    if groups.len() <= keep_recent_turns {
+        return messages.to_vec();
+    }
+
+    let mask_end = if keep_recent_turns == 0 {
+        messages.len()
+    } else {
+        groups[groups.len() - keep_recent_turns].0
+    };
+
+    messages
+        .iter()
+        .enumerate()
+        .map(|(idx, msg)| {
+            if idx == 0 || idx >= mask_end || msg.role != "user" {
+                return msg.clone();
+            }
+            match &msg.content {
+                MessageContent::Blocks(blocks) => {
+                    let masked_blocks = blocks
+                        .iter()
+                        .map(|block| match block {
+                            ContentBlock::ToolResult {
+                                tool_use_id,
+                                content,
+                                is_error,
+                            } => ContentBlock::ToolResult {
+                                tool_use_id: tool_use_id.clone(),
+                                content: mask_tool_result_content(
+                                    content,
+                                    *is_error,
+                                    max_result_chars,
+                                ),
+                                is_error: *is_error,
+                            },
+                            other => other.clone(),
+                        })
+                        .collect();
+                    Message {
+                        role: msg.role.clone(),
+                        content: MessageContent::Blocks(masked_blocks),
+                    }
+                }
+                MessageContent::Text(_) => msg.clone(),
+            }
+        })
+        .collect()
+}
+
+fn mask_tool_result_content(content: &str, is_error: bool, max_result_chars: usize) -> String {
+    if content.starts_with(MASKED_PREFIX) {
+        return content.to_string();
+    }
+    let char_count = content.chars().count();
+    if char_count <= max_result_chars {
+        return content.to_string();
+    }
+
+    let mut meta: Vec<String> = vec![format!("{} chars", format_thousands(char_count))];
+    if let Some(tool) = extract_tool_name(content) {
+        meta.push(format!("tool={tool}"));
+    }
+    if let Some(exit) = extract_exit_code(content) {
+        meta.push(format!("exit={exit}"));
+    }
+    if is_error {
+        meta.push("error=true".to_string());
+    }
+    if let Some(saved) = extract_saved_path(content) {
+        meta.push(format!("saved at {saved}"));
+    } else if let Some(path) = extract_file_path(content) {
+        meta.push(format!("path={path}"));
+    }
+
+    let placeholder = format!("{MASKED_PREFIX} {}]", meta.join(", "));
+    if placeholder.len() < content.len() {
+        placeholder
+    } else {
+        content.to_string()
+    }
+}
+
+fn format_thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn extract_tool_name(content: &str) -> Option<&str> {
+    let first_line = content.lines().next()?;
+    let rest = first_line.strip_prefix("[Tool result: ")?;
+    let name = rest.strip_suffix(']')?.trim();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+fn extract_exit_code(content: &str) -> Option<&str> {
+    for line in content.lines().take(6) {
+        if let Some(rest) = line.strip_prefix("Exit code:") {
+            let code = rest.trim().split_whitespace().next()?;
+            if !code.is_empty() {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+fn extract_saved_path(content: &str) -> Option<&str> {
+    let marker = "[Full output saved to: ";
+    let idx = content.rfind(marker)?;
+    let rest = &content[idx + marker.len()..];
+    let end = rest
+        .find(" —")
+        .or_else(|| rest.find(']'))
+        .unwrap_or(rest.len());
+    let path = rest[..end].trim();
+    if path.is_empty() { None } else { Some(path) }
+}
+
+fn extract_file_path(content: &str) -> Option<&str> {
+    for line in content.lines().take(4) {
+        if let Some(rest) = line.strip_prefix("Path:") {
+            let path = rest.trim();
+            if !path.is_empty() {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 /// Compact middle turns (`1..split`) into a summary placeholder while preserving
@@ -577,5 +775,204 @@ mod tests {
     fn find_safe_split_handles_empty_and_single_message() {
         assert_eq!(find_safe_split_index(&[], 6), 0);
         assert_eq!(find_safe_split_index(&[msg("user", "only")], 6), 1);
+    }
+
+    fn tool_result_msg(results: &[(&str, &str, bool)]) -> Message {
+        let blocks = results
+            .iter()
+            .map(|(id, content, is_error)| ContentBlock::ToolResult {
+                tool_use_id: (*id).to_string(),
+                content: (*content).to_string(),
+                is_error: *is_error,
+            })
+            .collect();
+        Message {
+            role: "user".to_string(),
+            content: MessageContent::Blocks(blocks),
+        }
+    }
+
+    fn first_tool_result(msg: &Message) -> (&str, &str, bool) {
+        match &msg.content {
+            MessageContent::Blocks(blocks) => blocks
+                .iter()
+                .find_map(|b| match b {
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } => Some((tool_use_id.as_str(), content.as_str(), *is_error)),
+                    _ => None,
+                })
+                .expect("expected ToolResult block"),
+            _ => panic!("expected Blocks content"),
+        }
+    }
+
+    #[test]
+    fn watermark_thresholds_match_65_and_80_percent() {
+        assert!(!should_mask(6499, 10000));
+        assert!(should_mask(6500, 10000));
+        assert!(!should_mask(0, 10000));
+        assert!(!should_mask(7000, 0));
+
+        assert!(!should_hard_compact(7999, 10000));
+        assert!(should_hard_compact(8000, 10000));
+        assert!(!should_hard_compact(0, 10000));
+        assert!(!should_hard_compact(9000, 0));
+    }
+
+    #[test]
+    fn mask_old_tool_results_preserves_recent_turns_and_folds_older_results() {
+        let large_exec_ok = format!(
+            "[Tool result: exec_command]\nCommand: cargo test\nExit code: 0\nOutput:\n{}\n\n\
+             [Full output saved to: /tmp/decipher/s1/exec_command_1.log — use read_file or grep_search to inspect]",
+            "test result line ok\n".repeat(700)
+        );
+        let large_exec_err = format!(
+            "[Tool result: exec_command]\nCommand: docker build .\nExit code: 1 (FAILED)\nOutput:\n{}",
+            "build failure trace line\n".repeat(400)
+        );
+        let large_file_read = format!(
+            "[Tool result: read_file]\nPath: /workspace/src/main.rs\nContent:\n{}",
+            "fn example() {}\n".repeat(300)
+        );
+        let recent_result_1 = format!(
+            "[Tool result: exec_command]\nCommand: cargo check\nExit code: 0\nOutput:\n{}",
+            "recent output line 1\n".repeat(200)
+        );
+        let recent_result_2 = format!(
+            "[Tool result: read_file]\nPath: /workspace/Cargo.toml\nContent:\n{}",
+            "recent output line 2\n".repeat(200)
+        );
+
+        let messages = vec![
+            msg("user", "Fix build failure"),
+            asst_tool_use(&["c1"], Some("Run tests first")),
+            tool_result_msg(&[("c1", &large_exec_ok, false)]),
+            asst_tool_use(&["c2", "c3"], Some("Inspect docker and main.rs")),
+            tool_result_msg(&[
+                ("c2", &large_exec_err, true),
+                ("c3", &large_file_read, false),
+            ]),
+            asst_tool_use(&["c4"], Some("Verify check")),
+            tool_result_msg(&[("c4", &recent_result_1, false)]),
+            asst_tool_use(&["c5"], Some("Read Cargo.toml")),
+            tool_result_msg(&[("c5", &recent_result_2, false)]),
+        ];
+
+        let before_tokens = estimate_message_tokens(&messages);
+        let masked = mask_old_tool_results(&messages, 2, 400);
+        let after_tokens = estimate_message_tokens(&masked);
+
+        // Protocol & structure remain strictly valid; all tool_use_ids preserved.
+        assert_valid_message_sequence(&masked);
+        assert_eq!(masked.len(), messages.len());
+        assert!(
+            after_tokens * 2 < before_tokens,
+            "expected substantial token reduction: before={before_tokens}, after={after_tokens}"
+        );
+
+        // Assistant reasoning and tool_use structure remain untouched.
+        assert!(matches!(
+            &masked[1].content,
+            MessageContent::Blocks(blocks)
+                if matches!(&blocks[0], ContentBlock::Text { text } if text == "Run tests first")
+        ));
+
+        // Turn 1 (old): masked with char count, tool name, exit=0, and saved log path.
+        let (id1, body1, err1) = first_tool_result(&masked[2]);
+        assert_eq!(id1, "c1");
+        assert!(!err1);
+        assert!(body1.starts_with("[tool_result omitted:"));
+        assert!(body1.contains("chars"));
+        assert!(body1.contains("tool=exec_command"));
+        assert!(body1.contains("exit=0"));
+        assert!(body1.contains("saved at /tmp/decipher/s1/exec_command_1.log"));
+
+        // Turn 2 (old, parallel): both tool_use_ids & error flags preserved.
+        if let MessageContent::Blocks(blocks) = &masked[4].content {
+            assert_eq!(blocks.len(), 2);
+            match &blocks[0] {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } => {
+                    assert_eq!(tool_use_id, "c2");
+                    assert!(*is_error);
+                    assert!(content.contains("exit=1"));
+                    assert!(content.contains("error=true"));
+                }
+                _ => panic!("expected ToolResult"),
+            }
+            match &blocks[1] {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } => {
+                    assert_eq!(tool_use_id, "c3");
+                    assert!(!*is_error);
+                    assert!(content.contains("tool=read_file"));
+                    assert!(content.contains("path=/workspace/src/main.rs"));
+                }
+                _ => panic!("expected ToolResult"),
+            }
+        } else {
+            panic!("expected Blocks for turn 2");
+        }
+
+        // Most recent 2 turns (c4, c5) are preserved verbatim.
+        let (id4, body4, _) = first_tool_result(&masked[6]);
+        assert_eq!(id4, "c4");
+        assert_eq!(body4, recent_result_1);
+
+        let (id5, body5, _) = first_tool_result(&masked[8]);
+        assert_eq!(id5, "c5");
+        assert_eq!(body5, recent_result_2);
+    }
+
+    #[test]
+    fn mask_old_tool_results_keeps_short_results_and_is_idempotent() {
+        let short_body = "[Tool result: exec_command]\nExit code: 0\nOutput:\nok";
+        let long_body = "x".repeat(2000);
+        let messages = vec![
+            msg("user", "mission"),
+            asst_tool_use(&["t1"], None),
+            tool_result_msg(&[("t1", short_body, false)]),
+            asst_tool_use(&["t2"], None),
+            tool_result_msg(&[("t2", &long_body, false)]),
+            asst_tool_use(&["t3"], None),
+            tool_result_msg(&[("t3", &long_body, false)]),
+        ];
+
+        let once = mask_old_tool_results(&messages, 1, 400);
+        assert_valid_message_sequence(&once);
+
+        // Short result (t1) kept verbatim; old long result (t2) masked; recent (t3) kept verbatim.
+        assert_eq!(first_tool_result(&once[2]).1, short_body);
+        assert!(first_tool_result(&once[4]).1.starts_with("[tool_result omitted:"));
+        assert_eq!(first_tool_result(&once[6]).1, long_body);
+
+        // Second pass must be idempotent.
+        let twice = mask_old_tool_results(&once, 1, 400);
+        assert_eq!(first_tool_result(&twice[4]).1, first_tool_result(&once[4]).1);
+    }
+
+    #[test]
+    fn mask_old_tool_results_noop_when_turns_within_keep_limit() {
+        let long_body = "a".repeat(2000);
+        let messages = vec![
+            msg("user", "mission"),
+            asst_tool_use(&["t1"], None),
+            tool_result_msg(&[("t1", &long_body, false)]),
+            asst_tool_use(&["t2"], None),
+            tool_result_msg(&[("t2", &long_body, false)]),
+        ];
+
+        let masked = mask_old_tool_results(&messages, 2, 400);
+        assert_eq!(first_tool_result(&masked[2]).1, long_body);
+        assert_eq!(first_tool_result(&masked[4]).1, long_body);
     }
 }
